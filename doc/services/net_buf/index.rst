@@ -11,9 +11,16 @@ Network Buffers
 Overview
 ********
 
-Network buffers are a core concept of how the networking stack
-(as well as the Bluetooth stack) pass data around. The API for them is
-defined in :zephyr_file:`include/zephyr/net_buf.h`.
+:dfn:`Network buffers` are generic objects which can be used to pass data around
+inside of and between :term:`software components <software component>`.
+
+.. note::
+
+  While network buffers were originally used in the networking stack (hence their name),
+  they are completely independent and can be used outside of it too. For example,
+  Zephyr's Bluetooth and USB stacks also make use of network buffers.
+
+The API for network buffers is defined in :zephyr_file:`include/zephyr/net_buf.h`.
 
 Buffer Layout
 *************
@@ -104,7 +111,11 @@ has ``user_data_size`` bytes of it, returned by
 The last argument of the pool definition is an optional destroy
 callback. When the last reference to a buffer is released, the callback
 is called instead of returning the buffer to the pool, and it must
-eventually call :c:func:`net_buf_destroy` to return it.
+eventually call :c:func:`net_buf_destroy` to return it. A callback that
+has a new use for the buffer calls :c:func:`net_buf_reuse` instead, right
+away or after it has set the buffer aside, which hands the buffer back as if
+it had just been allocated, without another allocator of the pool getting it
+first.
 
 The buffers have native support for being passed through k_fifo kernel
 objects. Use :c:func:`k_fifo_put` and :c:func:`k_fifo_get` to pass buffer
@@ -136,6 +147,11 @@ The pool type determines where the data of its buffers comes from:
    * - :c:macro:`NET_BUF_POOL_FIXED_DEFINE`
      - A static array with one chunk of ``data_size`` bytes per buffer.
      - Always the full chunk. Never waits.
+   * - :c:macro:`NET_BUF_POOL_FIXED_ALIGN_DEFINE`
+     - Same as :c:macro:`NET_BUF_POOL_FIXED_DEFINE`, with each chunk
+       starting at a multiple of ``align`` and ``data_size`` rounded up to
+       a multiple of it.
+     - Same as :c:macro:`NET_BUF_POOL_FIXED_DEFINE`.
    * - :c:macro:`NET_BUF_POOL_VAR_DEFINE`
      - A heap of ``data_size`` bytes shared by the buffers of the pool.
      - The size requested for each buffer. Waits for heap memory until the
@@ -147,8 +163,9 @@ The pool type determines where the data of its buffers comes from:
        multiple of it. A request for less than ``align`` bytes fails,
        unless it is for no data at all.
    * - :c:macro:`NET_BUF_POOL_HEAP_DEFINE`
-     - The system heap, through :c:func:`k_malloc`. Needs
-       :kconfig:option:`CONFIG_HEAP_MEM_POOL_SIZE`.
+     - The system heap, through :c:func:`k_aligned_alloc`. Needs
+       :kconfig:option:`CONFIG_HEAP_MEM_POOL_SIZE`. The data of a new
+       buffer is aligned for any type (``max_align_t``).
      - The size requested for each buffer. Never waits: fails at once when
        the heap is exhausted.
 
@@ -299,6 +316,11 @@ to it afterwards with :c:func:`net_buf_simple_restore`:
 
 The saved state is the position of the data, not its content: data
 written into the buffer in between is not undone.
+
+To pass a :c:struct:`net_buf` to a function that takes a
+:c:struct:`net_buf_simple`, such as the parser above, use
+:c:func:`net_buf_to_simple`. It returns the simple buffer that the buffer
+is built around, so data pulled through it is pulled from the buffer.
 
 Fragments
 *********
@@ -536,3 +558,4 @@ API Reference
 *************
 
 .. doxygengroup:: net_buf
+.. doxygengroup:: net_buf_simple

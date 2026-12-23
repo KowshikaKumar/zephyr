@@ -30,6 +30,7 @@ LOG_MODULE_REGISTER(net_http_server, CONFIG_NET_HTTP_SERVER_LOG_LEVEL);
 
 #include "../../ip/net_private.h"
 #include "headers/server_internal.h"
+#include "headers/http2_internal.h"
 
 BUILD_ASSERT(CONFIG_HTTP_SERVER_VERSION > 0,
 	     "HTTP server requires at least HTTP/1.x, HTTP/2 or HTTP/3 support");
@@ -146,6 +147,16 @@ static int setup_h1_h2_socket(const struct http_service_desc *svc, int af,
 			LOG_ERR("%s: setsockopt(%s): %d", "h1/2", "TLS_SEC_TAG_LIST", errno);
 			zsock_close(fd);
 			return -errno;
+		}
+
+		/* Run the TLS handshake in the server loop rather than in
+		 * accept(), so that a client slow to complete it does not
+		 * hold up the other clients. Sockets that do not support it
+		 * keep the handshake in accept().
+		 */
+		if (zsock_setsockopt(fd, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT, &(int){0},
+				     sizeof(int)) < 0) {
+			LOG_DBG("%s: setsockopt(%s): %d", "h1/2", "TLS_HANDSHAKE_ON_ACCEPT", errno);
 		}
 
 #if defined(CONFIG_HTTP_SERVER_TLS_USE_ALPN)
@@ -490,6 +501,9 @@ static int accept_new_client(int server_fd)
 	int new_socket;
 	net_socklen_t addrlen;
 	struct net_sockaddr_storage sa;
+	struct zsock_timeval send_timeout = {
+		.tv_sec = CONFIG_HTTP_SERVER_CLIENT_INACTIVITY_TIMEOUT,
+	};
 
 	memset(&sa, 0, sizeof(sa));
 	addrlen = sizeof(sa);
@@ -506,6 +520,15 @@ static int accept_new_client(int server_fd)
 				     &(int){1}, sizeof(int)) < 0) {
 			LOG_DBG("[%d] failed to set TCP_NODELAY (%d)", new_socket, errno);
 		}
+	}
+
+	/* A client that stops reading must not keep the server thread in a
+	 * send forever. The inactivity timer cannot stop such a send: it only
+	 * shuts down the receive side of the socket.
+	 */
+	if (zsock_setsockopt(new_socket, ZSOCK_SOL_SOCKET, ZSOCK_SO_SNDTIMEO, &send_timeout,
+			     sizeof(send_timeout)) < 0) {
+		LOG_DBG("[%d] failed to set SO_SNDTIMEO (%d)", new_socket, errno);
 	}
 
 	const char * const addrstr =
@@ -550,42 +573,47 @@ static void close_all_sockets(struct http_server_ctx *ctx)
 	}
 }
 
-static void client_release_resources(struct http_client_ctx *client)
+static void release_dynamic_resource(struct http_client_ctx *client,
+				     struct http_resource_detail *detail)
 {
-	struct http_resource_detail *detail;
 	struct http_resource_detail_dynamic *dynamic_detail;
 	struct http_request_ctx request_ctx;
-	struct http_response_ctx response_ctx;
+	struct http_response_ctx response_ctx = { 0 };
 
+	if (detail == NULL || detail->type != HTTP_RESOURCE_TYPE_DYNAMIC) {
+		return;
+	}
+
+	dynamic_detail = (struct http_resource_detail_dynamic *)detail;
+
+	if (dynamic_detail->holder != client) {
+		return;
+	}
+
+	/* If the client still holds the resource at this point,
+	 * it means the transaction was not complete. Release
+	 * the resource and notify application.
+	 */
+	dynamic_detail->holder = NULL;
+
+	if (dynamic_detail->cb == NULL) {
+		return;
+	}
+
+	populate_request_ctx(&request_ctx, NULL, 0, NULL);
+
+	dynamic_detail->cb(client, HTTP_SERVER_TRANSACTION_ABORTED, &request_ctx, &response_ctx,
+			   dynamic_detail->user_data);
+}
+
+static void client_release_resources(struct http_client_ctx *client)
+{
 	HTTP_SERVICE_FOREACH(service) {
 		HTTP_SERVICE_FOREACH_RESOURCE(service, resource) {
-			detail = resource->detail;
-
-			if (detail->type != HTTP_RESOURCE_TYPE_DYNAMIC) {
-				continue;
-			}
-
-			dynamic_detail = (struct http_resource_detail_dynamic *)detail;
-
-			if (dynamic_detail->holder != client) {
-				continue;
-			}
-
-			/* If the client still holds the resource at this point,
-			 * it means the transaction was not complete. Release
-			 * the resource and notify application.
-			 */
-			dynamic_detail->holder = NULL;
-
-			if (dynamic_detail->cb == NULL) {
-				continue;
-			}
-
-			populate_request_ctx(&request_ctx, NULL, 0, NULL);
-
-			dynamic_detail->cb(client, HTTP_SERVER_TRANSACTION_ABORTED, &request_ctx,
-					   &response_ctx, dynamic_detail->user_data);
+			release_dynamic_resource(client, resource->detail);
 		}
+
+		release_dynamic_resource(client, service->res_fallback);
 	}
 }
 
@@ -607,6 +635,11 @@ void http_server_release_client(struct http_client_ctx *client)
 	(void)k_work_cancel_delayable(&client->inactivity_timer);
 
 	client_release_resources(client);
+
+#if defined(CONFIG_HTTP_SERVER_VERSION_2)
+	http_hpack_dynamic_table_free(client->hpack_table);
+	client->hpack_table = NULL;
+#endif
 
 	client->service->data->num_clients--;
 
@@ -756,6 +789,12 @@ static void init_client_ctx(struct http_client_ctx *client, const struct http_se
 	client->preface_sent = false;
 	client->settings_acked = false;
 	client->window_size = HTTP_SERVER_INITIAL_WINDOW_SIZE;
+	client->hpack_table = NULL;
+	client->hpack_table_missed = false;
+	client->send_window_size = HTTP2_INITIAL_WINDOW_SIZE;
+	client->peer_initial_window_size = HTTP2_INITIAL_WINDOW_SIZE;
+	client->send_timed_out = false;
+	client->send_wait_ticks = 0;
 
 	if (IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_3)) {
 		client->is_h3 = false;
@@ -821,6 +860,23 @@ int enter_http_done_state(struct http_client_ctx *client)
 	return -EAGAIN;
 }
 
+/* An HTTP/2 DATA, HEADERS, CONTINUATION or SETTINGS frame without payload
+ * leaves nothing in the buffer once its header is parsed. It still has to be
+ * processed now: it may end the header block or the request, and the client
+ * may send nothing more until it is answered.
+ */
+static bool http2_empty_frame_pending(const struct http_client_ctx *client)
+{
+	if (!IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_2) || client->current_frame.length != 0) {
+		return false;
+	}
+
+	return client->server_state == HTTP_SERVER_FRAME_DATA_STATE ||
+	       client->server_state == HTTP_SERVER_FRAME_HEADERS_STATE ||
+	       client->server_state == HTTP_SERVER_FRAME_CONTINUATION_STATE ||
+	       client->server_state == HTTP_SERVER_FRAME_SETTINGS_STATE;
+}
+
 static int handle_http_request(struct http_client_ctx *client)
 {
 	int ret = -EINVAL;
@@ -872,6 +928,14 @@ static int handle_http_request(struct http_client_ctx *client)
 			ret = IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_2) ?
 				handle_http_frame_priority(client) : -ENOTSUP;
 			break;
+		case HTTP_SERVER_FRAME_PING_STATE:
+			ret = IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_2) ?
+				handle_http_frame_ping(client) : -ENOTSUP;
+			break;
+		case HTTP_SERVER_FRAME_UNKNOWN_STATE:
+			ret = IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_2) ?
+				handle_http_frame_unknown(client) : -ENOTSUP;
+			break;
 		case HTTP_SERVER_FRAME_PADDING_STATE:
 			ret = IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_2) ?
 				handle_http_frame_padding(client) : -ENOTSUP;
@@ -883,7 +947,7 @@ static int handle_http_request(struct http_client_ctx *client)
 			ret = handle_http_done(client);
 			break;
 		}
-	} while (ret >= 0 && client->data_len > 0);
+	} while (ret >= 0 && (client->data_len > 0 || http2_empty_frame_pending(client)));
 
 	if (ret < 0 && ret != -EAGAIN) {
 		return ret;
@@ -1298,10 +1362,15 @@ static void handle_http_data(struct http_server_ctx *ctx, int i)
 	client->data_len += ret;
 	http_client_timer_restart(client);
 
+	/* The time limit of the sends applies to the answer to this data */
+	client->send_wait_ticks = 0;
+
 	ret = handle_http_request(client);
 	if (ret < 0 && ret != -EAGAIN) {
 		if (ret == -ENOTCONN) {
 			LOG_DBG("Client closed connection while handling request");
+		} else if (client->send_timed_out) {
+			LOG_DBG("Client did not take the response in time (%d)", ret);
 		} else {
 			LOG_ERR("HTTP request handling error (%d)", ret);
 		}
@@ -1789,6 +1858,20 @@ struct http_resource_detail *get_resource_detail(const struct http_service_desc 
 	return NULL;
 }
 
+/* Like fs_stat(), but only a regular file counts: a directory of that name
+ * is not something the server can serve.
+ */
+static int stat_file(const char *fname, struct fs_dirent *dirent)
+{
+	int ret = fs_stat(fname, dirent);
+
+	if ((ret == 0) && (dirent->type != FS_DIR_ENTRY_FILE)) {
+		return -ENOENT;
+	}
+
+	return ret;
+}
+
 int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 			  uint8_t supported_compression, enum http_compression *chosen_compression)
 {
@@ -1800,7 +1883,7 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 		*chosen_compression = HTTP_NONE;
 		if (IS_BIT_SET(supported_compression, HTTP_BR)) {
 			snprintk(fname + len, fname_size - len, ".br");
-			ret = fs_stat(fname, &dirent);
+			ret = stat_file(fname, &dirent);
 			if (ret == 0) {
 				*chosen_compression = HTTP_BR;
 				goto return_filename;
@@ -1808,7 +1891,7 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 		}
 		if (IS_BIT_SET(supported_compression, HTTP_GZIP)) {
 			snprintk(fname + len, fname_size - len, ".gz");
-			ret = fs_stat(fname, &dirent);
+			ret = stat_file(fname, &dirent);
 			if (ret == 0) {
 				*chosen_compression = HTTP_GZIP;
 				goto return_filename;
@@ -1816,7 +1899,7 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 		}
 		if (IS_BIT_SET(supported_compression, HTTP_ZSTD)) {
 			snprintk(fname + len, fname_size - len, ".zst");
-			ret = fs_stat(fname, &dirent);
+			ret = stat_file(fname, &dirent);
 			if (ret == 0) {
 				*chosen_compression = HTTP_ZSTD;
 				goto return_filename;
@@ -1824,7 +1907,7 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 		}
 		if (IS_BIT_SET(supported_compression, HTTP_COMPRESS)) {
 			snprintk(fname + len, fname_size - len, ".lzw");
-			ret = fs_stat(fname, &dirent);
+			ret = stat_file(fname, &dirent);
 			if (ret == 0) {
 				*chosen_compression = HTTP_COMPRESS;
 				goto return_filename;
@@ -1832,7 +1915,7 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 		}
 		if (IS_BIT_SET(supported_compression, HTTP_DEFLATE)) {
 			snprintk(fname + len, fname_size - len, ".zz");
-			ret = fs_stat(fname, &dirent);
+			ret = stat_file(fname, &dirent);
 			if (ret == 0) {
 				*chosen_compression = HTTP_DEFLATE;
 				goto return_filename;
@@ -1841,7 +1924,7 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 		/* No compressed file found, try the original filename */
 		fname[len] = '\0';
 	}
-	ret = fs_stat(fname, &dirent);
+	ret = stat_file(fname, &dirent);
 	if (ret != 0) {
 		return -ENOENT;
 	}
@@ -1849,6 +1932,54 @@ int http_server_find_file(char *fname, size_t fname_size, size_t *file_size,
 return_filename:
 	*file_size = dirent.size;
 	return ret;
+}
+
+static bool path_has_extension(const char *path, int len)
+{
+	for (int i = len - 1; i >= 0 && path[i] != '/'; i--) {
+		if (path[i] == '.') {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+int http_server_find_static_fs_file(const struct http_resource_detail_static_fs *static_fs_detail,
+				    char *url, char *fname, size_t fname_size, char *content_type,
+				    size_t content_type_size, size_t *file_size,
+				    uint8_t supported_compression,
+				    enum http_compression *chosen_compression)
+{
+	int len = http_server_path_len_without_query(url);
+	int ret;
+
+	if (len == 1) {
+		/* url is just the leading slash, use index.html as filename */
+		snprintk(fname, fname_size, "%s/index.html", static_fs_detail->fs_path);
+	} else {
+		http_server_get_content_type_from_extension(url, content_type, content_type_size);
+		snprintk(fname, fname_size, "%s%.*s", static_fs_detail->fs_path, len, url);
+	}
+
+	ret = http_server_find_file(fname, fname_size, file_size, supported_compression,
+				    chosen_compression);
+	if (ret == 0 || static_fs_detail->fallback_file == NULL || path_has_extension(url, len)) {
+		return ret;
+	}
+
+	/* A path without an extension is a client-side route, serve the fallback file.
+	 * A missing asset keeps its 404.
+	 */
+	snprintk(fname, fname_size, "%s/%s", static_fs_detail->fs_path,
+		 static_fs_detail->fallback_file);
+	strncpy(content_type, "text/html", content_type_size);
+	http_server_get_content_type_from_extension(fname, content_type, content_type_size);
+
+	NET_DBG("%.*s not found, serving %s", len, url, fname);
+
+	return http_server_find_file(fname, fname_size, file_size, supported_compression,
+				     chosen_compression);
 }
 
 void http_server_get_content_type_from_extension(char *url, char *content_type,
@@ -1872,13 +2003,89 @@ void http_server_get_content_type_from_extension(char *url, char *content_type,
 	}
 }
 
+/* Map a send that timed out to -ETIMEDOUT and mark the client, so that the
+ * client is closed with no 500 response. Make that close abortive (SO_LINGER
+ * with a zero time), so that the connections of peers that keep a zero window
+ * do not pile up. A send times out with EAGAIN after SO_SNDTIMEO, or, on a TCP
+ * socket without TLS, with ENOBUFS after CONFIG_NET_SOCKET_MAX_SEND_WAIT. On a
+ * TLS socket ENOBUFS means that no network buffer was free. HTTP/3 stream
+ * errors are returned unchanged.
+ */
+static int handle_send_error(struct http_client_ctx *client, int err)
+{
+	static const struct net_linger abort_on_close = {
+		.l_onoff = 1,
+		.l_linger = 0,
+	};
+	bool timeout = (err == EAGAIN);
+
+	if (IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_3) && client->is_h3) {
+		return -err;
+	}
+
+	if ((err == ENOBUFS) && (client->service != NULL)) {
+		bool is_tls = COND_CODE_1(CONFIG_NET_SOCKETS_SOCKOPT_TLS,
+					  (client->service->sec_tag_list != NULL), (false));
+
+		timeout = !is_tls;
+	}
+
+	if (!timeout) {
+		return -err;
+	}
+
+	client->send_timed_out = true;
+
+	(void)zsock_setsockopt(client->fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_LINGER, &abort_on_close,
+			       sizeof(abort_on_close));
+
+	return -ETIMEDOUT;
+}
+
+/* Fail the next send when the server has already waited in sends for
+ * CONFIG_HTTP_SERVER_RESPONSE_SEND_TIMEOUT to answer the data that the client
+ * sent last. The send timeout of the socket starts again for each send, so
+ * without this limit a client that takes a little data before each send
+ * timeout keeps the server thread for as long as the response lasts. The check
+ * comes before a send: a send that has started can still wait for the send
+ * timeout of the socket. HTTP/3 streams do not use this limit.
+ */
+static int check_send_wait(struct http_client_ctx *client)
+{
+	const int64_t limit_ticks = k_sec_to_ticks_ceil64(CONFIG_HTTP_SERVER_RESPONSE_SEND_TIMEOUT);
+
+	if ((CONFIG_HTTP_SERVER_RESPONSE_SEND_TIMEOUT == 0) ||
+	    (IS_ENABLED(CONFIG_HTTP_SERVER_VERSION_3) && client->is_h3) ||
+	    (client->send_wait_ticks < limit_ticks)) {
+		return 0;
+	}
+
+	return handle_send_error(client, EAGAIN);
+}
+
 int http_server_sendall(struct http_client_ctx *client, const void *buf, size_t len)
 {
 	while (len) {
-		ssize_t out_len = zsock_send(client->fd, buf, len, 0);
+		ssize_t out_len;
+		int ret;
+
+		ret = check_send_wait(client);
+		if (ret < 0) {
+			return ret;
+		}
+
+		/* With no limit, do not read the uptime around the send */
+		if (CONFIG_HTTP_SERVER_RESPONSE_SEND_TIMEOUT == 0) {
+			out_len = zsock_send(client->fd, buf, len, 0);
+		} else {
+			int64_t send_start = k_uptime_ticks();
+
+			out_len = zsock_send(client->fd, buf, len, 0);
+			client->send_wait_ticks += k_uptime_ticks() - send_start;
+		}
 
 		if (out_len < 0) {
-			return -errno;
+			return handle_send_error(client, errno);
 		}
 
 		buf = (const char *)buf + out_len;
@@ -1914,19 +2121,35 @@ int http_server_sendall_iov(struct http_client_ctx *client, struct net_iovec *io
 	}
 
 	while (msg.msg_iovlen > 0) {
-		ssize_t out_len = zsock_sendmsg(client->fd, &msg, 0);
+		ssize_t out_len;
+		int ret;
+
+		ret = check_send_wait(client);
+		if (ret < 0) {
+			return ret;
+		}
+
+		/* With no limit, do not read the uptime around the send */
+		if (CONFIG_HTTP_SERVER_RESPONSE_SEND_TIMEOUT == 0) {
+			out_len = zsock_sendmsg(client->fd, &msg, 0);
+		} else {
+			int64_t send_start = k_uptime_ticks();
+
+			out_len = zsock_sendmsg(client->fd, &msg, 0);
+			client->send_wait_ticks += k_uptime_ticks() - send_start;
+		}
 
 		if (out_len < 0) {
 			if (errno != EOPNOTSUPP && errno != ENOTSUP) {
-				return -errno;
+				return handle_send_error(client, errno);
 			}
 
 			/* The socket does not support sendmsg(), send the remaining
 			 * buffers one by one instead.
 			 */
 			for (size_t i = 0; i < msg.msg_iovlen; i++) {
-				int ret = http_server_sendall(client, msg.msg_iov[i].iov_base,
-							      msg.msg_iov[i].iov_len);
+				ret = http_server_sendall(client, msg.msg_iov[i].iov_base,
+							  msg.msg_iov[i].iov_len);
 
 				if (ret < 0) {
 					return ret;
@@ -2079,5 +2302,5 @@ again:
 	}
 }
 
-K_THREAD_DEFINE(http_server_tid, CONFIG_HTTP_SERVER_STACK_SIZE,
-		http_server_thread, NULL, NULL, NULL, THREAD_PRIORITY, 0, 0);
+K_KERNEL_THREAD_DEFINE(http_server_tid, CONFIG_HTTP_SERVER_STACK_SIZE,
+		       http_server_thread, NULL, NULL, NULL, THREAD_PRIORITY, 0, 0);

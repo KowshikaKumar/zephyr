@@ -358,7 +358,7 @@ Test Scenario, Test Suite, and Test Case names must follow to these basic rules:
    of **at least three sections** delimited with a dot (``.``):
 
    * **Ztest tests**:
-     a Test Scenario identifier from the corresponding ``testcase.yaml`` file,
+     a Test Scenario identifier from the corresponding ``tests.yaml`` file,
      a Ztest suite name, and a Ztest test name:
      ``<Test Scenario identifier>.<Ztest suite name>.<Ztest test name>``
 
@@ -657,7 +657,7 @@ sysbuild: <True|False> (default False)
     in tests requiring sysbuild support being skipped.
 
 harness: <string>
-    A harness keyword in the ``testcase.yaml`` file identifies a Twister
+    A harness keyword in the ``tests.yaml`` file identifies a Twister
     harness needed to run a test successfully. A harness is a feature of
     Twister and implemented by Twister, some harnesses are defined as
     placeholders and have no implementation yet.
@@ -1291,10 +1291,15 @@ passed take it. A Python exception in the controllers, which they log in
 ``bumble-controllers.log`` in the build directory and survive, or controllers
 that exit before the test ends make the test, and each case that passed, an
 error whatever the devices reported.
+
 ``{addrN}`` and ``{ctrlN}`` placeholders in the device argument strings expand
-to controller N's Bluetooth device address and TCP endpoint. Bumble must be
-importable by the Python interpreter running Twister; otherwise the test is
-built but not run:
+to controller N's Bluetooth device address and TCP endpoint. A guest with
+another HCI driver names its option with ``controller_option``; an empty string
+adds nothing, for a test that passes ``{ctrlN}`` itself. A peer written as a
+mapping of ``args`` and ``image`` runs the application that ``image`` names
+among the scenario's ``required_applications`` instead of the test's own
+image. Bumble must be importable by the Python interpreter running Twister;
+otherwise the test is built but not run:
 
 .. code-block:: yaml
 
@@ -1335,6 +1340,20 @@ Command line arguments define the initial scope in the following way:
 * ``-G/--integration``: all platforms from an ``integration_platforms`` list in
   a given test configuration file. If a test has no ``integration_platforms``
   *"scope presumption"* will happen;
+* ``--vendor`` (can be used multiple times) and/or ``--platform-filter <EXPR>``:
+  platforms matching the given vendor and/or an expression over the
+  platform's static metadata attributes (``name``, ``arch``, ``vendor``,
+  ``soc``, ``soc_series`` and ``soc_family``), e.g.
+  ``--platform-filter 'soc_family == "stm32"'`` or
+  ``--platform-filter 'arch == "arm" and vendor == "st"``. The SoC attributes
+  are derived from the SoC's :file:`soc.yml` file and are not configurable in a
+  board's ``twister.yaml`` file. These filters compose:
+  when both are given, only platforms matching *all* of them are selected;
+  multiple ``--vendor`` values are combined with a logical "or". Use
+  "and"/"or"/parentheses inside the ``--platform-filter`` expression to
+  combine multiple conditions. When combined with ``--arch``, ``--vendor``
+  and ``--platform-filter`` choose the initial platform scope and
+  ``--arch`` narrows the resulting instances.
 * No scope argument: *"scope presumption"* will happen.
 
 *"Scope presumption"*: A list of Twister's :ref:`default platforms <twister_default_testing_board>`
@@ -1672,6 +1691,10 @@ in a hardware map.
 Would result in calling ``./custom_flash_script.py
 --build-dir <build directory> --board-id <board identification>
 --flag "complex, argument"``.
+
+The same ``--build-dir`` and ``--board-id`` arguments are passed to the scripts
+set with the ``pre_script``, ``post_flash_script`` and ``post_script`` fields of
+the hardware map, and with the ``--pre-script`` command line option.
 
 .. _twister_fixtures:
 

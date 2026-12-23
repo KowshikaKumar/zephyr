@@ -30,10 +30,9 @@
 #include <zephyr/ztest_assert.h>
 #include <zephyr/ztest_test.h>
 
-#include <sys/errno.h>
-
 #include "audio/bap_endpoint.h"
 #include "audio/bap_iso.h"
+#include "bap_unicast_client.h"
 #include "cap_initiator.h"
 #include "conn.h"
 #include "expects_util.h"
@@ -41,21 +40,21 @@
 
 BUILD_ASSERT(CONFIG_BT_MAX_CONN * (CONFIG_BT_BAP_UNICAST_CLIENT_ASE_SNK_COUNT +
 				   CONFIG_BT_BAP_UNICAST_CLIENT_ASE_SRC_COUNT) >=
-	     CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT);
+	     CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT);
 
 /* Either BT_AUDIO_DIR_SINK or BT_AUDIO_DIR_SOURCE */
 #define INDEX_TO_DIR(_idx) (((_idx) & 1U) + 1U)
 
 struct cap_initiator_test_unicast_start_fixture {
 	struct bt_cap_unicast_group_stream_pair_param
-		group_pair_params[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT];
-	struct bt_cap_stream cap_streams[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT];
+		group_pair_params[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT];
+	struct bt_cap_stream cap_streams[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT];
 	struct bt_cap_unicast_group_stream_param
-		group_stream_param[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT];
+		group_stream_param[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT];
 	struct bt_bap_ep *snk_eps[CONFIG_BT_MAX_CONN][CONFIG_BT_BAP_UNICAST_CLIENT_ASE_SNK_COUNT];
 	struct bt_bap_ep *src_eps[CONFIG_BT_MAX_CONN][CONFIG_BT_BAP_UNICAST_CLIENT_ASE_SRC_COUNT];
 	struct bt_cap_unicast_audio_start_stream_param
-		audio_start_stream_params[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT];
+		audio_start_stream_params[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT];
 	struct bt_cap_unicast_audio_start_param audio_start_param;
 	struct bt_cap_unicast_group *unicast_group;
 	struct bt_cap_unicast_group_param group_param;
@@ -116,6 +115,7 @@ static void cap_initiator_test_unicast_start_fixture_init(
 
 	fixture->group_param.packing = BT_ISO_PACKING_SEQUENTIAL;
 	fixture->group_param.params_count = pair_cnt;
+	fixture->group_param.sca = BT_GAP_SCA_UNKNOWN;
 	fixture->group_param.params = fixture->group_pair_params;
 
 	err = bt_cap_unicast_group_create(&fixture->group_param, &fixture->unicast_group);
@@ -217,6 +217,7 @@ static void cap_initiator_test_unicast_start_before(void *f)
 	int err;
 
 	(void)memset(fixture, 0, sizeof(*fixture));
+	mock_bap_unicast_client_set_started_before_connected(false);
 	cap_initiator_test_unicast_start_fixture_init(f);
 
 	err = bt_cap_initiator_register_cb(&mock_cap_initiator_cb);
@@ -245,7 +246,7 @@ static void cap_initiator_test_unicast_start_after(void *f)
 
 	if (fixture->unicast_group != NULL) {
 		struct bt_cap_stream
-			*cap_stream_ptrs[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT];
+			*cap_stream_ptrs[CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT];
 		struct bt_cap_unicast_audio_stop_param param = {
 			.type = BT_CAP_SET_TYPE_AD_HOC,
 			.count = 0U,
@@ -284,7 +285,8 @@ ZTEST_SUITE(cap_initiator_test_unicast_start, NULL, cap_initiator_test_unicast_s
 	    cap_initiator_test_unicast_start_before, cap_initiator_test_unicast_start_after,
 	    cap_initiator_test_unicast_start_teardown);
 
-static ZTEST_F(cap_initiator_test_unicast_start, test_initiator_unicast_start)
+static void
+run_initiator_unicast_start_test(struct cap_initiator_test_unicast_start_fixture *fixture)
 {
 	int err;
 
@@ -318,6 +320,18 @@ static ZTEST_F(cap_initiator_test_unicast_start, test_initiator_unicast_start)
 		zassert_equal(state, BT_BAP_EP_STATE_STREAMING,
 			      "[%zu]: Stream %p unexpected state: %d", i, bap_stream, state);
 	}
+}
+
+static ZTEST_F(cap_initiator_test_unicast_start, test_initiator_unicast_start)
+{
+	run_initiator_unicast_start_test(fixture);
+}
+
+static ZTEST_F(cap_initiator_test_unicast_start,
+	       test_initiator_unicast_start_started_before_connected)
+{
+	mock_bap_unicast_client_set_started_before_connected(true);
+	run_initiator_unicast_start_test(fixture);
 }
 
 static ZTEST_F(cap_initiator_test_unicast_start, test_initiator_unicast_start_inval_param_null)
@@ -391,7 +405,7 @@ static ZTEST_F(cap_initiator_test_unicast_start,
 {
 	int err;
 
-	fixture->audio_start_param.count = CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT + 1U;
+	fixture->audio_start_param.count = CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT + 1U;
 
 	err = bt_cap_initiator_unicast_audio_start(&fixture->audio_start_param);
 	zassert_equal(err, -EINVAL, "Unexpected return value %d", err);

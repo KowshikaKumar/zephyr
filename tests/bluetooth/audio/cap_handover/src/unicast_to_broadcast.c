@@ -55,7 +55,7 @@ ZTEST_RULE(mock_rule, mock_init_rule_before, mock_destroy_rule_after);
 #define STREAMS_PER_DIRECTION 2
 #define MAX_STREAMS           4
 BUILD_ASSERT(MAX_STREAMS >= STREAMS_PER_DIRECTION);
-BUILD_ASSERT(CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_STREAM_COUNT >= MAX_STREAMS);
+BUILD_ASSERT(CONFIG_BT_BAP_UNICAST_CLIENT_GROUP_CIS_COUNT >= MAX_STREAMS);
 BUILD_ASSERT(CONFIG_BT_BAP_BROADCAST_SRC_STREAM_COUNT >= STREAMS_PER_DIRECTION);
 
 struct cap_handover_unicast_to_broadcast_test_suite_fixture {
@@ -272,12 +272,16 @@ static void cap_handover_unicast_to_broadcast_test_suite_after(void *f)
 	if (mock_unicast_to_broadcast_complete_cb_fake.arg3_history[0] != NULL) {
 		struct bt_cap_broadcast_source *broadcast_source =
 			mock_unicast_to_broadcast_complete_cb_fake.arg3_history[0];
+		bool can_delete;
 
 		err = bt_cap_initiator_broadcast_audio_stop(broadcast_source);
-		zassert_true(err == 0 || err == -EALREADY || err == -EBADMSG,
-			     "Unexpected error: %d", err);
-		err = bt_cap_initiator_broadcast_audio_delete(broadcast_source);
-		zassert_true(err == 0, "Unexpected error: %d", err);
+		can_delete = err == 0 || err == -EALREADY || err == -EBADMSG;
+		zassert_true(can_delete, "Unexpected error: %d", err);
+
+		if (can_delete) {
+			err = bt_cap_initiator_broadcast_audio_delete(broadcast_source);
+			zassert_true(err == 0, "Unexpected error: %d", err);
+		}
 	}
 }
 

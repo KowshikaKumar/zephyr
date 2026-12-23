@@ -30,6 +30,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/lorawan/packets.h>
 
 #include "mac_internal.h"
 #include <radio.h>
@@ -38,7 +39,6 @@
 LOG_MODULE_REGISTER(lorawan_native_mac, CONFIG_LORAWAN_LOG_LEVEL);
 
 #define RX_SETUP_MARGIN_MS	50
-#define RX2_DELAY_OFFSET_MS	1000
 #define RX_TIMEOUT_MARGIN_MS	100
 
 /* PHY frame overhead: MHDR(1) + FHDR(7) + FPort(1) + MIC(4) */
@@ -120,7 +120,7 @@ int mac_do_tx_rx(struct lwan_ctx *ctx, const struct mac_tx_params *params)
 	int64_t tx_done_time;
 	int ret;
 
-	ret = region->get_tx_params(params->tx_dr_idx, ctx->mac.tx_power_idx,
+	ret = lwan_region_tx_params(ctx, params->tx_dr_idx, ctx->mac.tx_power_idx,
 				    &tx_dr, &tx_power);
 	if (ret != 0) {
 		return ret;
@@ -140,6 +140,7 @@ int mac_do_tx_rx(struct lwan_ctx *ctx, const struct mac_tx_params *params)
 	}
 
 	tx_done_time = k_uptime_get();
+	ctx->mac.ul_tx_done_ms = tx_done_time;
 
 	if (IS_ENABLED(CONFIG_LORAWAN_NATIVE_DUTY_CYCLE)) {
 		uint32_t airtime = radio_airtime(params->frame_len);
@@ -152,7 +153,7 @@ int mac_do_tx_rx(struct lwan_ctx *ctx, const struct mac_tx_params *params)
 	}
 
 	/* --- RX1 window --- */
-	ret = region->get_rx1_params(params->tx_freq, params->tx_dr_idx,
+	ret = lwan_region_rx1_params(ctx, params->tx_freq, params->tx_dr_idx,
 				     ctx->session.rx1_dr_offset,
 				     &rx_freq, &rx_dr);
 	if (ret != 0) {
@@ -169,8 +170,7 @@ int mac_do_tx_rx(struct lwan_ctx *ctx, const struct mac_tx_params *params)
 	}
 
 	/* --- RX2 window --- */
-	ret = region->get_rx2_params(ctx->session.rx2_datarate, &rx_freq,
-				       &rx_dr);
+	ret = lwan_region_rx2_params(region, ctx->session.rx2_datarate, &rx_freq, &rx_dr);
 	if (ret != 0) {
 		return ret;
 	}
@@ -202,9 +202,8 @@ static void mac_do_set_datarate(struct lwan_ctx *ctx,
 	}
 
 	if (ctx->region == NULL ||
-	    ctx->region->get_tx_params((uint8_t)dr_req->dr,
-				       ctx->mac.tx_power_idx,
-				       &p, &power) != 0) {
+	    lwan_region_tx_params(ctx, (uint8_t)dr_req->dr,
+				  ctx->mac.tx_power_idx, &p, &power) != 0) {
 		ret = -EINVAL;
 	} else {
 		ctx->current_dr = dr_req->dr;
@@ -246,7 +245,8 @@ static void mac_do_set_channels_mask(struct lwan_ctx *ctx,
 
 	for (size_t i = 0; i < ctx->channel_count; i++) {
 		uint16_t word = mask_req->channels_mask[i / 16];
-		bool enabled = (word & BIT(i % 16)) != 0;
+		bool enabled = ctx->channels[i].frequency != 0 &&
+			       (word & BIT(i % 16)) != 0;
 
 		ctx->channels[i].enabled = enabled;
 	}
@@ -255,12 +255,32 @@ signal_result:
 	engine_signal_result(req, ret);
 }
 
+/* Trigger an empty unconfirmed uplink so a queued MAC command goes out now
+ * rather than waiting for the next application send.  mac_do_send() signals
+ * @p req itself.
+ */
+static void mac_force_empty_uplink(struct lwan_ctx *ctx, const struct lwan_req *req)
+{
+	struct lwan_send_req send_req = {
+		.data = NULL,
+		.len = 0,
+		.port = 0,
+		.type = LORAWAN_MSG_UNCONFIRMED,
+	};
+	struct lwan_req send_msg = {
+		.type = LWAN_REQ_SEND,
+		.data = &send_req,
+		.done = req->done,
+		.result = req->result,
+	};
+
+	mac_do_send(ctx, &send_msg);
+}
+
 static void mac_do_link_check(struct lwan_ctx *ctx,
 			      const struct lwan_req *req)
 {
 	const struct lwan_link_check_req *lc_req = req->data;
-	struct lwan_send_req send_req;
-	struct lwan_req send_msg;
 
 	/* LinkCheckReq rides in the FOpts of the next uplink */
 	ctx->mac.link_check_pending = true;
@@ -270,24 +290,53 @@ static void mac_do_link_check(struct lwan_ctx *ctx,
 		return;
 	}
 
-	/* Trigger an empty unconfirmed uplink so the queued LinkCheckReq
-	 * goes out now rather than waiting for the next application send.
-	 * mac_do_send() signals the request itself.
-	 */
-	send_req = (struct lwan_send_req){
-		.data = NULL,
-		.len = 0,
-		.port = 0,
-		.type = LORAWAN_MSG_UNCONFIRMED,
-	};
-	send_msg = (struct lwan_req){
-		.type = LWAN_REQ_SEND,
-		.data = &send_req,
-		.done = req->done,
-		.result = req->result,
-	};
+	mac_force_empty_uplink(ctx, req);
+}
 
-	mac_do_send(ctx, &send_msg);
+static void mac_do_device_time(struct lwan_ctx *ctx, const struct lwan_req *req)
+{
+	const struct lwan_device_time_req *dt_req = req->data;
+
+	/* DeviceTimeReq rides in the FOpts of the next uplink */
+	ctx->mac.device_time_pending = true;
+
+	if (!dt_req->force_request) {
+		engine_signal_result(req, 0);
+		return;
+	}
+
+	mac_force_empty_uplink(ctx, req);
+}
+
+static void mac_do_join_airtime(struct lwan_ctx *ctx,
+				const struct lwan_req *req)
+{
+	struct lwan_dr_params tx_dr;
+	uint32_t tx_freq;
+	int32_t delay_ms;
+	uint8_t tx_dr_idx;
+	int8_t tx_power;
+	int ret;
+
+	/* Determine the datarate of the join request. The datarate is still reported when
+	 * every join channel is currently duty-cycle blocked.
+	 */
+	ret = ctx->region->select_join_channel(ctx->channels, ctx->channel_count, &tx_freq,
+					       &tx_dr_idx, &delay_ms);
+	if ((ret != 0) && (ret != -ENOBUFS)) {
+		engine_signal_result(req, ret);
+		return;
+	}
+
+	/* Get the transmit parameters */
+	ret = ctx->region->get_tx_params(tx_dr_idx, ctx->mac.tx_power_idx, &tx_dr, &tx_power);
+	if (ret == 0) {
+		/* Get the airtime for the join request packet */
+		ret = radio_airtime_params(tx_dr.sf, tx_dr.bw,
+					   sizeof(struct lorawan_pkt_join_request));
+	}
+
+	engine_signal_result(req, ret);
 }
 
 void mac_process_req(struct lwan_ctx *ctx, const struct lwan_req *req)
@@ -313,6 +362,12 @@ void mac_process_req(struct lwan_ctx *ctx, const struct lwan_req *req)
 		break;
 	case LWAN_REQ_LINK_CHECK:
 		mac_do_link_check(ctx, req);
+		break;
+	case LWAN_REQ_DEVICE_TIME:
+		mac_do_device_time(ctx, req);
+		break;
+	case LWAN_REQ_JOIN_AIRTIME:
+		mac_do_join_airtime(ctx, req);
 		break;
 	default:
 		LOG_WRN("Unknown request type: %d", req->type);
